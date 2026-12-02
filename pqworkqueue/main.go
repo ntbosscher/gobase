@@ -35,6 +35,10 @@ func init() {
 	var err error
 
 	DebugPrintJobStats = env.OptionalBool("PQWORKQUEUE_PRINT_JOB_STATS", false)
+
+	if reservedConnections < 0 {
+		log.Fatal("PQWORKQUEUE_RESERVED_CONNECTIONS must not be negative: ", reservedConnections)
+	}
 	// With PQWORKQUEUE_SKIP_MIGRATE, the app must create the tables below itself, including pq_worker_active.
 	skipAll := env.OptionalBool("PQWORKQUEUE_SKIP_MIGRATE", false)
 	skipThis := env.Optional("PQWORKQUEUE_MIGRATION_LEVEL", "") == "2026-Oct-23"
@@ -170,7 +174,7 @@ func (w *watcherInfo) processWork(queueName string) {
 	})
 
 	for {
-		ok, isolationLevel, callback, middleware, retainResultsFor, delayCallback, done := w.startWorkConcurrencyCheck(queueName)
+		job, done, ok := w.startWorkConcurrencyCheck(queueName)
 		if !ok {
 			// either we don't handle this queue or we're at the concurrency limit
 			return
@@ -189,7 +193,7 @@ func (w *watcherInfo) processWork(queueName string) {
 			// job waiting up to FallbackCheckInterval. Freeing the slot first closes that race.
 			didWork := func() bool {
 				defer done()
-				return w.startWork(queueName, isolationLevel, callback, middleware, retainResultsFor, delayCallback, claimed)
+				return w.startWork(job, claimed)
 			}()
 
 			if didWork {
@@ -249,7 +253,19 @@ func checkBusyLogGate(queueNames []string) []string {
 	return out
 }
 
-func (w *watcherInfo) startWorkConcurrencyCheck(queueName string) (ok bool, isolationLevel sql.IsolationLevel, callback Worker, middleware []Middleware, retainResultsFor time.Duration, delayCallback DelayForLoadCallback, done func()) {
+// jobConfig is the queue settings that one job runs with.
+type jobConfig struct {
+	queueName        string
+	isolationLevel   sql.IsolationLevel
+	callback         Worker
+	middleware       []Middleware
+	retainResultsFor time.Duration
+	delayCallback    DelayForLoadCallback
+	dbConnections    int
+	noWrapperTx      bool
+}
+
+func (w *watcherInfo) startWorkConcurrencyCheck(queueName string) (job *jobConfig, done func(), ok bool) {
 	w.muListeningFor.RLock()
 	defer w.muListeningFor.RUnlock()
 
@@ -268,17 +284,22 @@ func (w *watcherInfo) startWorkConcurrencyCheck(queueName string) (ok bool, isol
 		return
 	}
 
-	ok = true
-
-	isolationLevel = w.defaultTxIsolationLevel
+	isolationLevel := w.defaultTxIsolationLevel
 	if info.TxIsolationLevel != nil {
 		isolationLevel = *info.TxIsolationLevel
 	}
 
-	callback = info.Callback
-	middleware = info.Middleware
-	retainResultsFor = info.RetainResultsFor
-	delayCallback = info.DelayForLoadCallback
+	job = &jobConfig{
+		queueName:        queueName,
+		isolationLevel:   isolationLevel,
+		callback:         info.Callback,
+		middleware:       info.Middleware,
+		retainResultsFor: info.RetainResultsFor,
+		delayCallback:    info.DelayForLoadCallback,
+		dbConnections:    info.dbConnections(),
+		noWrapperTx:      info.NoWrapperTx,
+	}
+
 	return
 }
 
@@ -288,7 +309,7 @@ func (w *watcherInfo) startWorkConcurrencyCheck(queueName string) (ok bool, isol
 // was available (so the caller stops looping). The claim, callback and result-store all happen in a
 // single outer transaction, so a crash mid-job rolls back `started_at` and the job is retried.
 // It returns ranJob=true if a job was claimed (and therefore a concurrency slot is about to free).
-func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLevel, callback Worker, middleware []Middleware, retainResultsFor time.Duration, delayCallback DelayForLoadCallback, claimed chan bool) (ranJob bool) {
+func (w *watcherInfo) startWork(job *jobConfig, claimed chan bool) (ranJob bool) {
 
 	claimSignalled := false
 	signalClaimed := func(v bool) {
@@ -303,12 +324,12 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 	// a no-op; otherwise this tells the caller to stop looping.
 	defer signalClaimed(false)
 
-	if delayCallback != nil {
+	if job.delayCallback != nil {
 		count := 0
 		delayStart := time.Now()
 
 		for {
-			delayInfo := delayCallback(time.Since(delayStart), count)
+			delayInfo := job.delayCallback(time.Since(delayStart), count)
 			if delayInfo == nil || delayInfo.DelayFor <= 0 {
 				break
 			}
@@ -325,17 +346,16 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 
 	// Accepted risk / connection budgeting: this outer transaction (claim -> run callback -> store
 	// result) stays open for the ENTIRE job, holding one pool connection the whole time, and the
-	// callback below runs in a SECOND transaction (WithTx2) on its own connection. So each in-flight
-	// job pins ~2 connections from the model connection pool. Size the pool accordingly:
-	// pool MaxOpenConns >= 2 * (sum of NConcurrent across all queues) + headroom for the rest of the app,
-	// otherwise long-running jobs can starve the pool and stall the whole application.
+	// callback below runs in a SECOND transaction (WithTx2) on its own connection, unless the queue
+	// has NoWrapperTx. Reserve the connections the job declares before the claim, so in-flight jobs
+	// can't starve the pool.
 	// See deadlock.go for how a deadlock through these 2 transactions is broken.
-	jobLimit.acquire()
-	defer jobLimit.release()
+	granted, fits := jobLimit.acquire(job.dbConnections)
+	defer jobLimit.release(granted)
 
 	err := model.WithTx(context.Background(), func(ctx context.Context, tx *sqlx.Tx) error {
 
-		meta, message, outerPid, err := getAndClaimJob(ctx, queueName)
+		meta, message, outerPid, err := getAndClaimJob(ctx, job.queueName)
 		if err != nil {
 			if !errors.Is(err, sql.ErrNoRows) {
 				Logger.Println("failed to get job:", err.Error())
@@ -349,6 +369,13 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 		signalClaimed(true)
 		ranJob = true
 
+		// the pool limit dropped below what this queue needs since it registered, so release the
+		// claim and retry the job after a delay, in case the pool grows again
+		if !fits {
+			Logger.Println(fmt.Errorf("%w: queue %s needs %d, retrying job %s", ErrPoolTooSmall, job.queueName, job.dbConnections, meta.ID))
+			return model.ExecContext(ctx, `update pq_worker_queue set started_at = null, start_after = $1 where id = $2`, time.Now().UTC().Add(DeadlockRetryDelay), meta.ID)
+		}
+
 		var result []byte
 		tStart := time.Now()
 
@@ -360,35 +387,56 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 
 		published := false
 
-		err2 := model.WithTx2(innerCtx, isolationLevel, func(ctx context.Context, tx *sqlx.Tx) (innerErr error) {
-			defer er.HandleErrors(func(input *er.HandlerInput) {
-				innerErr = input.Error
-			})
-
-			var innerPid int32
-			er.Check(model.GetContext(ctx, &innerPid, `select pg_backend_pid()`))
-
-			if !detector.setRunning(meta.ID) {
-				return context.Cause(ctx)
-			}
-
-			published = detector.publish(meta.ID, outerPid, innerPid)
-
-			// stop tracking before commit, since the connection then goes back to the pool
-			defer detector.remove(meta.ID)
-
+		runCallback := func(ctx context.Context) {
 			if DebugPrintJobStats {
-				Debug.Println("starting job for", "queue:"+queueName, "arg:"+getDebugStringForMessage(message))
+				Debug.Println("starting job for", "queue:"+job.queueName, "arg:"+getDebugStringForMessage(message))
 			}
 
-			exec := callback
-			for _, item := range middleware {
+			exec := job.callback
+			for _, item := range job.middleware {
 				exec = item(exec)
 			}
 
 			result = exec(ctx, message, meta)
-			return
-		})
+		}
+
+		var err2 error
+		if job.noWrapperTx {
+			err2 = func() (innerErr error) {
+				defer er.HandleErrors(func(input *er.HandlerInput) {
+					innerErr = input.Error
+				})
+
+				// the job waits for no callback connection, so the detector treats it as running at once
+				if !detector.setRunning(meta.ID) {
+					return context.Cause(innerCtx)
+				}
+
+				runCallback(innerCtx)
+				return
+			}()
+		} else {
+			err2 = model.WithTx2(innerCtx, job.isolationLevel, func(ctx context.Context, tx *sqlx.Tx) (innerErr error) {
+				defer er.HandleErrors(func(input *er.HandlerInput) {
+					innerErr = input.Error
+				})
+
+				var innerPid int32
+				er.Check(model.GetContext(ctx, &innerPid, `select pg_backend_pid()`))
+
+				if !detector.setRunning(meta.ID) {
+					return context.Cause(ctx)
+				}
+
+				published = detector.publish(meta.ID, outerPid, innerPid)
+
+				// stop tracking before commit, since the connection then goes back to the pool
+				defer detector.remove(meta.ID)
+
+				runCallback(ctx)
+				return
+			})
+		}
 
 		if published {
 			detector.unpublish(meta.ID)
@@ -406,7 +454,7 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 		}
 
 		if DebugPrintJobStats {
-			Debug.Println("finished job for", "queue:"+queueName, "arg:"+getDebugStringForMessage(message), "duration:"+time.Since(tStart).String())
+			Debug.Println("finished job for", "queue:"+job.queueName, "arg:"+getDebugStringForMessage(message), "duration:"+time.Since(tStart).String())
 		}
 
 		commitErr := nulls.String{}
@@ -426,7 +474,7 @@ func (w *watcherInfo) startWork(queueName string, isolationLevel sql.IsolationLe
 				retain_until = $3,
 				commit_error = $4
 			where id = $5
-		`, result, time.Now().UTC(), time.Now().UTC().Add(retainResultsFor), commitErr, meta.ID)
+		`, result, time.Now().UTC(), time.Now().UTC().Add(job.retainResultsFor), commitErr, meta.ID)
 
 		if err != nil {
 			Logger.Println("failed to store result:", err)
@@ -728,10 +776,11 @@ type WorkerJobMeta struct {
 }
 
 // Worker processes the job and can return a byte slice to be stored as a result
-// Note: ctx is executed within a model.Tx
+// Note: ctx is executed within a model.Tx, unless the queue has WorkerInfo.NoWrapperTx
 //
-// Do all database work through ctx. Do not open a nested transaction (model.WithTx etc.) and do not
-// use model with a context that has no tx. See deadlock.go for why.
+// Do all database work through ctx. A callback that also opens a nested transaction (model.WithTx
+// etc.) or uses model with a context that has no tx must declare those connections in
+// WorkerInfo.MaxDbConnectionsUsed. See deadlock.go for why.
 type Worker = func(ctx context.Context, input json.RawMessage, meta WorkerJobMeta) []byte
 type Middleware = func(next Worker) Worker
 
@@ -757,6 +806,18 @@ func StartWorkers(info *WorkerInfo) {
 		panic("missing Callback")
 	}
 
+	if info.NoWrapperTx && info.TxIsolationLevel != nil {
+		panic(fmt.Sprintf("queue %s: TxIsolationLevel has no effect with NoWrapperTx", info.QueueName))
+	}
+
+	if info.MaxDbConnectionsUsed < 0 {
+		panic(fmt.Sprintf("queue %s: MaxDbConnectionsUsed must not be negative", info.QueueName))
+	}
+
+	if total, budget := info.dbConnections(), jobLimit.budget(); total > budget {
+		panic(fmt.Sprintf("queue %s: a job needs %d connections, more than the model pool can give jobs (%d)", info.QueueName, total, budget))
+	}
+
 	addListen <- info
 }
 
@@ -777,8 +838,38 @@ type WorkerInfo struct {
 	TxIsolationLevel     *sql.IsolationLevel
 	DelayForLoadCallback DelayForLoadCallback
 
+	// MaxDbConnectionsUsed is the number of model pool connections that one job of this queue opens
+	// itself at the same time, outside the ctx it gets. It does not include the job-tracking and
+	// wrapper transactions that pqworkqueue opens for the job.
+	MaxDbConnectionsUsed int
+
+	// NoWrapperTx gives the callback a ctx with no tx, so the job holds only its job-tracking
+	// transaction.
+	//
+	// The callback can use model directly, and must declare those connections in
+	// MaxDbConnectionsUsed. The deadlock detector can't follow lock waits through the callback's
+	// connections, so a callback that waits on a lock its own job-tracking transaction holds (e.g. a
+	// write to its own pq_worker_queue row) blocks forever.
+	NoWrapperTx bool
+
 	nActive   int
 	muNActive sync.Mutex
+}
+
+// dbConnections is the number of model pool connections that one job of this queue holds.
+func (w *WorkerInfo) dbConnections() int {
+	conns := 1 // 1 connection for job-tx
+
+	if !w.NoWrapperTx {
+		conns++ // wrapper tx
+	}
+
+	// sometimes the worker wants to setup more transactions
+	if w.MaxDbConnectionsUsed > 0 {
+		conns += w.MaxDbConnectionsUsed
+	}
+
+	return conns
 }
 
 func (w *WorkerInfo) isAtConcurrencyLimit() bool {

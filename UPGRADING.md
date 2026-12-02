@@ -9,6 +9,7 @@ to fix when you bump the version. Every entry is tagged:
 
 It covers these upgrade windows, newest first:
 
+- [**`v0.15.0` → next**](#v0150--next) — pqworkqueue connection budget per queue.
 - [**`v0.14.1` → `v0.15.0`**](#v0141--v0150) — new optional package `pqworkqueue/pqprogress`.
 - [**`v0.12.2` → `v0.13.0`**](#v0122--v0130) — pqworkqueue deadlock detection and a global job limit.
 - [**`v0.8.0` → `v0.9.0`**](#v080--v090) — per-client rate limiting, request/websocket DoS caps,
@@ -22,6 +23,55 @@ Regenerate the raw diff for any package with:
 git diff v0.8.0..HEAD -- <path>          # the v0.9.0 window
 git diff 2cb8487..v0.8.0 -- <path>       # the earlier window
 ```
+
+---
+
+# `v0.15.0` → next
+
+No call site has to change.
+
+<a id="pqworkqueue-next"></a>
+## pqworkqueue
+
+- New: `WorkerInfo.MaxDbConnectionsUsed` (default 0). It is the number of model pool connections
+  that one job opens itself at the same time, outside the `ctx` it gets. It does not include the 2
+  connections that pqworkqueue holds for each job (the job-tracking and wrapper transactions). Set it
+  with `WithMaxDbConnectionsUsed`:
+  ```go
+  q.RegisterWorker(4, cb, pqworkqueue.WithMaxDbConnectionsUsed(1))
+  ```
+  A callback that opens a nested transaction or uses `model` with a context that has no tx must
+  count those connections in `MaxDbConnectionsUsed`.
+
+- New: env `PQWORKQUEUE_RESERVED_CONNECTIONS` (default 2). It is the number of model pool
+  connections that jobs never use, so the rest of the app can still get a connection.
+
+- New: `WorkerInfo.NoWrapperTx`, set with `WithNoWrapperTx()`. The callback gets a `ctx` with no tx,
+  and the job holds only its job-tracking transaction (1 connection). The callback can use `model`
+  directly, and must count those connections in `MaxDbConnectionsUsed`:
+  ```go
+  q.RegisterWorker(4, cb, pqworkqueue.WithNoWrapperTx(), pqworkqueue.WithMaxDbConnectionsUsed(1))
+  ```
+  - The deadlock detector does not cover these jobs. A callback that waits on a lock held by its own
+    job-tracking transaction (for example, a write to its own `pq_worker_queue` row) blocks forever.
+  - Registration panics when `TxIsolationLevel` is also set.
+
+- **[behavior]** — The global job limit now counts connections, not jobs. In-flight jobs of all
+  queues together hold at most `MaxOpenConns - PQWORKQUEUE_RESERVED_CONNECTIONS` connections (at
+  least 2). Jobs wait for connections in arrival order. Each job needs 2 + `MaxDbConnectionsUsed`
+  (1 + `MaxDbConnectionsUsed` with `NoWrapperTx`). With the defaults, the limit is the same as in
+  `v0.13.0`.
+
+- **[behavior]** — `StartWorkers` / `RegisterWorker` panics when `MaxDbConnectionsUsed` is
+  negative, or when the connections a job needs are more than
+  `MaxOpenConns - PQWORKQUEUE_RESERVED_CONNECTIONS`.
+  - Fix: make the pool larger, lower `PQWORKQUEUE_RESERVED_CONNECTIONS`, or lower
+    `MaxDbConnectionsUsed`.
+
+- **[behavior]** — If the pool limit drops after a queue registers, and a job now needs more than
+  `MaxOpenConns - PQWORKQUEUE_RESERVED_CONNECTIONS`, the job does not run. It logs
+  `ErrPoolTooSmall` and runs again after `DeadlockRetryDelay` (10s). While it is claimed, it holds the whole budget, so other
+  jobs wait for a short time.
 
 ---
 

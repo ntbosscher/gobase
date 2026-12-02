@@ -61,12 +61,27 @@ func (q *Queue2[T]) AddOpt(ctx context.Context, arg T, opt *AddOption2[T]) (stri
 type callbackFx[T any] func(ctx context.Context, arg T) []byte
 type configUpdateFx func(*WorkerInfo)
 
+// WithNoWrapperTx sets WorkerInfo.NoWrapperTx for RegisterWorker.
+func WithNoWrapperTx() func(*WorkerInfo) {
+	return func(info *WorkerInfo) {
+		info.NoWrapperTx = true
+	}
+}
+
+// WithMaxDbConnectionsUsed sets WorkerInfo.MaxDbConnectionsUsed for RegisterWorker.
+func WithMaxDbConnectionsUsed(n int) func(*WorkerInfo) {
+	return func(info *WorkerInfo) {
+		info.MaxDbConnectionsUsed = n
+	}
+}
+
 func (q *Queue2[T]) RegisterWorker(concurrent int, callback callbackFx[T], updateConfig ...configUpdateFx) {
 
 	config := &WorkerInfo{
 		QueueName:   q.name,
 		NConcurrent: concurrent,
-		// The worker owns its transaction (the ctx passed to `callback` is inside a model tx). If the
+		// The worker owns its transaction (the ctx passed to `callback` is inside a model tx, unless
+		// NoWrapperTx is set). If the
 		// callback panics, we recover it here and record the error as the job's result — the job is
 		// marked complete and is NOT retried. Because the panic is recovered here (rather than
 		// propagating out to roll back the tx), any work the callback committed, or wrote before

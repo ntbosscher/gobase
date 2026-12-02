@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ntbosscher/gobase/env"
 	"github.com/ntbosscher/gobase/er"
 	"github.com/ntbosscher/gobase/model"
 	"github.com/ntbosscher/gobase/pqshared"
@@ -261,46 +262,77 @@ func (d *deadlockDetector) cancelLockWait(id string) bool {
 	return true
 }
 
-// jobLimit caps in-flight jobs so they hold at most all but 2 connections of the model pool, since
-// each job holds up to 2 connections.
-var jobLimit = newJobLimiter()
+// reservedConnections is the number of model pool connections that jobs never use, so the rest of
+// the app can still get a connection.
+var reservedConnections = env.OptionalInt("PQWORKQUEUE_RESERVED_CONNECTIONS", 2)
+
+var ErrPoolTooSmall = errors.New("pqworkqueue: job needs more connections than the model pool can give jobs")
+
+// jobLimit caps the model pool connections that in-flight jobs hold, see WorkerInfo.MaxDbConnectionsUsed.
+var jobLimit = &jobLimiter{}
 
 type jobLimiter struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	active int
+	mu      sync.Mutex
+	used    int
+	waiters []*limitWaiter
 }
 
-func newJobLimiter() *jobLimiter {
-	l := &jobLimiter{}
-	l.cond = sync.NewCond(&l.mu)
-	return l
+type limitWaiter struct {
+	n       int
+	granted int
+	fits    bool
+	ready   chan struct{}
 }
 
-func (l *jobLimiter) limit() int {
+// budget is the number of connections that jobs can hold, at least enough for one job that opens
+// no connections of its own.
+func (l *jobLimiter) budget() int {
 	maxOpen := model.Stats(context.Background()).MaxOpenConnections
 	if maxOpen <= 0 {
 		return math.MaxInt
 	}
 
-	return max(1, (maxOpen-2)/2)
+	return maxOpen - reservedConnections
 }
 
-func (l *jobLimiter) acquire() {
+// acquire waits until n connections are free, and returns the number to give back to release.
+// Waiters get their connections in arrival order, so a large job is not starved by smaller jobs.
+// When n is more than the whole budget, it waits for the whole budget and returns fits = false,
+// so the caller can skip the job without a deadlock.
+func (l *jobLimiter) acquire(n int) (granted int, fits bool) {
+	l.mu.Lock()
+
+	w := &limitWaiter{n: n, ready: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
+	l.grantLocked()
+	l.mu.Unlock()
+
+	<-w.ready
+	return w.granted, w.fits
+}
+
+func (l *jobLimiter) release(granted int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	for l.active >= l.limit() {
-		l.cond.Wait()
-	}
-
-	l.active++
+	l.used -= granted
+	l.grantLocked()
 }
 
-func (l *jobLimiter) release() {
-	l.mu.Lock()
-	l.active--
-	l.mu.Unlock()
+func (l *jobLimiter) grantLocked() {
+	budget := l.budget()
 
-	l.cond.Broadcast()
+	for len(l.waiters) > 0 {
+		w := l.waiters[0]
+		take := min(w.n, budget)
+		if l.used+take > budget {
+			return
+		}
+
+		l.waiters = l.waiters[1:]
+		l.used += take
+		w.granted = take
+		w.fits = w.n <= budget
+		close(w.ready)
+	}
 }
