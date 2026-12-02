@@ -9,7 +9,7 @@ to fix when you bump the version. Every entry is tagged:
 
 It covers these upgrade windows, newest first:
 
-- [**`v0.15.0` → next**](#v0150--next) — pqworkqueue connection budget per queue.
+- [**`v0.15.0` → `v0.16.0`**](#v0150--v0160) — pqworkqueue connection budget per queue, `NoWrapperTx`.
 - [**`v0.14.1` → `v0.15.0`**](#v0141--v0150) — new optional package `pqworkqueue/pqprogress`.
 - [**`v0.12.2` → `v0.13.0`**](#v0122--v0130) — pqworkqueue deadlock detection and a global job limit.
 - [**`v0.8.0` → `v0.9.0`**](#v080--v090) — per-client rate limiting, request/websocket DoS caps,
@@ -26,11 +26,11 @@ git diff 2cb8487..v0.8.0 -- <path>       # the earlier window
 
 ---
 
-# `v0.15.0` → next
+# `v0.15.0` → `v0.16.0`
 
 No call site has to change.
 
-<a id="pqworkqueue-next"></a>
+<a id="pqworkqueue-v0160"></a>
 ## pqworkqueue
 
 - New: `WorkerInfo.MaxDbConnectionsUsed` (default 0). It is the number of model pool connections
