@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"path/filepath"
@@ -114,7 +115,7 @@ func (u *uploadIterator) Run(ctx context.Context) error {
 					Bucket:             aws.String(bucket),
 					Key:                aws.String(item.Key),
 					Body:               item.Body,
-					ContentDisposition: aws.String("attachment; filename=" + item.FileName),
+					ContentDisposition: aws.String(contentDisposition(Attachment, item.FileName)),
 				})
 
 				if err2 != nil {
@@ -233,10 +234,17 @@ func DownloadLink2(ctx context.Context, key string, downloadType DownloadType, f
 		contentType = nil
 	}
 
+	// Only show types inline that the browser cannot run script from. Other
+	// types (or an unknown type, where the uploader's Content-Type applies)
+	// download as an attachment.
+	if downloadType == Inline && (contentType == nil || !isSafeInlineType(*contentType)) {
+		downloadType = Attachment
+	}
+
 	req, err := s3svc.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket:                     aws.String(bucket),
 		Key:                        aws.String(key),
-		ResponseContentDisposition: aws.String(string(downloadType) + "; filename=" + sanitizeDownloadFileName(fileName)),
+		ResponseContentDisposition: aws.String(contentDisposition(downloadType, fileName)),
 		ResponseContentType:        contentType,
 	}, func(o *s3.PresignOptions) {
 		o.Expires = 5 * time.Minute
@@ -281,6 +289,93 @@ func GetPreSignedUploadURL3(ctx context.Context, key string, expiry time.Duratio
 	return rq.URL, nil
 }
 
+// GetPreSignedUploadURL4 returns a presigned PUT URL that accepts only a body of
+// exactly contentLength bytes with the given Content-Type header. The client
+// must send both headers with these values. Keep expiry short: the URL can be
+// used again until it expires.
+func GetPreSignedUploadURL4(ctx context.Context, key string, expiry time.Duration, contentLength int64, contentType string) (string, error) {
+	if contentLength <= 0 {
+		return "", errors.New("s3fs: contentLength must be greater than 0")
+	}
+
+	if contentType == "" {
+		return "", errors.New("s3fs: contentType is required")
+	}
+
+	cfg, err := sessOpt(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	s3svc := s3.NewPresignClient(s3.NewFromConfig(cfg))
+
+	rq, err := s3svc.PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(bucket),
+		Key:           aws.String(key),
+		ContentLength: aws.Int64(contentLength),
+		ContentType:   aws.String(contentType),
+	}, func(o *s3.PresignOptions) {
+		o.Expires = expiry
+	})
+
+	if err != nil {
+		return "", err
+	}
+
+	return rq.URL, nil
+}
+
+// PreSignedPost is a browser form upload. POST a multipart/form-data body to URL
+// with every entry of Fields as a form field, and the file as the last field
+// (named "file").
+type PreSignedPost struct {
+	URL    string
+	Fields map[string]string
+}
+
+// GetPreSignedPost returns a presigned form upload that accepts a file of 1 to
+// maxSize bytes with the given Content-Type. Keep expiry short: the form can be
+// used again until it expires.
+func GetPreSignedPost(ctx context.Context, key string, expiry time.Duration, maxSize int64, contentType string) (*PreSignedPost, error) {
+	if maxSize <= 0 {
+		return nil, errors.New("s3fs: maxSize must be greater than 0")
+	}
+
+	if contentType == "" {
+		return nil, errors.New("s3fs: contentType is required")
+	}
+
+	cfg, err := sessOpt(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	s3svc := s3.NewPresignClient(s3.NewFromConfig(cfg))
+
+	rq, err := s3svc.PresignPostObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	}, func(o *s3.PresignPostOptions) {
+		o.Expires = expiry
+		o.Conditions = []any{
+			[]any{"content-length-range", 1, maxSize},
+			map[string]string{"Content-Type": contentType},
+		}
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	fields := maps.Clone(rq.Values)
+	fields["Content-Type"] = contentType
+
+	return &PreSignedPost{
+		URL:    rq.URL,
+		Fields: fields,
+	}, nil
+}
+
 // Remove is a convenience function for Remove2 with a background context
 // Deprecated: use Remove2 instead
 func Remove(key string) error {
@@ -305,10 +400,67 @@ func Remove2(ctx context.Context, key string) error {
 	return err
 }
 
-// there's a chrome bug that doesn't handle commas in Content-Disposition filenames
-// https://answers.nuxeo.com/general/q/d8348e07fe5e441183bae07dfda00e40/Comma-in-file-name-cause-problem-in-Chrome-Browser
-func sanitizeDownloadFileName(fileName string) string {
-	return strings.Replace(fileName, ",", "", -1)
+func isSafeInlineType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+
+	switch mediaType {
+	case "image/svg+xml":
+		return false
+	case "application/pdf", "text/plain":
+		return true
+	}
+
+	return strings.HasPrefix(mediaType, "image/") ||
+		strings.HasPrefix(mediaType, "video/") ||
+		strings.HasPrefix(mediaType, "audio/")
+}
+
+// contentDisposition builds a Content-Disposition value with an ASCII fallback
+// filename and an RFC 5987 encoded filename* for the full name.
+func contentDisposition(downloadType DownloadType, fileName string) string {
+	return string(downloadType) + `; filename="` + asciiFileName(fileName) + `"; filename*=UTF-8''` + rfc5987Encode(fileName)
+}
+
+// asciiFileName replaces characters that are not safe in a quoted filename.
+// Commas are also replaced: some Chrome versions do not handle them
+// (https://answers.nuxeo.com/general/q/d8348e07fe5e441183bae07dfda00e40/Comma-in-file-name-cause-problem-in-Chrome-Browser).
+func asciiFileName(fileName string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\\' || r == ',' || r == ';' {
+			return '_'
+		}
+
+		return r
+	}, fileName)
+}
+
+func rfc5987Encode(value string) string {
+	const hex = "0123456789ABCDEF"
+
+	sb := strings.Builder{}
+	for _, c := range []byte(value) {
+		if isRFC5987AttrChar(c) {
+			sb.WriteByte(c)
+			continue
+		}
+
+		sb.WriteByte('%')
+		sb.WriteByte(hex[c>>4])
+		sb.WriteByte(hex[c&0x0f])
+	}
+
+	return sb.String()
+}
+
+func isRFC5987AttrChar(c byte) bool {
+	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+		return true
+	}
+
+	return strings.IndexByte("!#$&+-.^_`|~", c) >= 0
 }
 
 // SetPermission updates the object's permission to the canned acl (see https://docs.aws.amazon.com/AmazonS3/latest/userguide/acl-overview.html#canned-acl)

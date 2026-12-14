@@ -68,6 +68,14 @@ type Config struct {
 	// If ValidateActiveUser returns an error, we'll assume the user is no longer valid
 	// and force them to re-login
 	//
+	// It gets the claims of the refresh token. Use it to end sessions (after a
+	// password reset, or "log out everywhere"). Either:
+	//   - compare claims.IssuedAt with a per-user "sessions valid after" time, or
+	//   - put a per-user session version in claims.Extra from CredentialChecker,
+	//     and compare it with the current version.
+	// An access token that is already issued stays valid until it expires
+	// (AccessTokenLifeTime).
+	//
 	// if not set, this check will be ignored
 	ValidateActiveUser ActiveUserValidator
 
@@ -125,21 +133,30 @@ type Config struct {
 	LoginPerIPRateLimitWindow   time.Duration
 	LoginPerIPRateLimitDisabled bool
 
-	// LoginPerUsernameRateLimitCount / LoginPerUsernameRateLimitWindow set a
-	// per-account failed-attempt lockout on the login endpoint, complementing the
-	// per-IP limit above: a single account (by username) is allowed
-	// LoginPerUsernameRateLimitCount failed login attempts within
-	// LoginPerUsernameRateLimitWindow before further attempts are rejected with
-	// 429 Too Many Requests until its bucket refills. This throttles a distributed
-	// / low-and-slow brute force spread across many IPs against one account, which
-	// the per-IP limit alone cannot stop. Successful logins don't consume the
-	// bucket.
+	// LoginPerUsernameRateLimitCount / LoginPerUsernameRateLimitWindow set two
+	// buckets on the login endpoint. Each allows LoginPerUsernameRateLimitCount
+	// failed login attempts within LoginPerUsernameRateLimitWindow:
 	//
-	// Defaults when unset: 5 attempts per 15 minutes. Set
-	// LoginPerUsernameRateLimitDisabled to turn it off entirely.
+	//   - (username, client IP): when empty, attempts are rejected with 429 Too
+	//     Many Requests until it refills.
+	//   - username only: when empty, each attempt waits
+	//     LoginPerUsernameThrottleDelay before the credential check. It is never
+	//     rejected, so failed attempts from other IPs cannot lock out a user who
+	//     has the correct password.
+	//
+	// Successful logins don't consume the buckets.
+	//
+	// Defaults when unset: 5 attempts per 15 minutes, 2s delay. Set
+	// LoginPerUsernameRateLimitDisabled to turn both buckets off entirely.
 	LoginPerUsernameRateLimitCount    int
 	LoginPerUsernameRateLimitWindow   time.Duration
+	LoginPerUsernameThrottleDelay     time.Duration
 	LoginPerUsernameRateLimitDisabled bool
+
+	// OmitTokensFromBody leaves the access and refresh tokens out of the JSON
+	// body of the login and refresh responses. Set it when the client uses only
+	// the HttpOnly cookies, so that script on the page cannot read the tokens.
+	OmitTokensFromBody bool
 
 	// route prefixes that don't require authentication
 	PublicRoutePrefixes []string
@@ -452,6 +469,10 @@ func refreshHandler(config *Config) res.HandlerFunc2 {
 			Partitioned: config.PartitionedCookies,
 		})
 
+		if config.OmitTokensFromBody {
+			return res.Ok()
+		}
+
 		return res.Ok(map[string]interface{}{
 			"accessToken": accessToken,
 		})
@@ -511,11 +532,14 @@ func setupSession(rq *res.Request, user *auth.UserInfo, config *Config) (info *S
 func loginHandler(config *Config) res.HandlerFunc2 {
 
 	// Throttles on failed login attempts, built once so all requests share the
-	// same buckets. Only failed logins consume a token, so buckets empty under
-	// brute-force / credential-stuffing but not under normal use.
+	// same buckets. A token is reserved before the credential check and refunded
+	// on success, so only failed logins count, and parallel requests cannot all
+	// pass before the first failure is counted.
 	//
 	//   - ipLimiter keys by client IP: stops one source spamming logins.
-	//   - accountLimiter keys by username: stops a distributed brute force
+	//   - accountLimiter keys by (username, IP): stops one source targeting an
+	//     account, and does not lock the account out for other sources.
+	//   - usernameThrottle keys by username: slows a distributed brute force
 	//     spread across many IPs against a single account.
 	var ipLimiter *ratelimit.KeyedLimiter
 	if !config.LoginPerIPRateLimitDisabled {
@@ -533,6 +557,7 @@ func loginHandler(config *Config) res.HandlerFunc2 {
 	}
 
 	var accountLimiter *ratelimit.KeyedLimiter
+	var usernameThrottle *ratelimit.KeyedLimiter
 	if !config.LoginPerUsernameRateLimitDisabled {
 		count := config.LoginPerUsernameRateLimitCount
 		if count == 0 {
@@ -545,14 +570,20 @@ func loginHandler(config *Config) res.HandlerFunc2 {
 		}
 
 		accountLimiter = ratelimit.NewKeyed(count, window)
+		usernameThrottle = ratelimit.NewKeyed(count, window)
+	}
+
+	throttleDelay := config.LoginPerUsernameThrottleDelay
+	if throttleDelay == 0 {
+		throttleDelay = 2 * time.Second
 	}
 
 	return func(rq *res.Request) res.Responder {
+		ctx := rq.Context()
+		ipKey := loginRateLimitKey(rq)
 
-		var ipKey string
 		if ipLimiter != nil {
-			ipKey = loginRateLimitKey(rq)
-			if err := ipLimiter.IsLimited(ipKey); err != nil {
+			if err := ipLimiter.Take(ipKey); err != nil {
 				return res.TooMayRequests()
 			}
 		}
@@ -572,23 +603,33 @@ func loginHandler(config *Config) res.HandlerFunc2 {
 
 		creds.Raw = jsonBytes
 
-		accountKey := accountLockoutKey(creds.Username)
+		username := accountLockoutKey(creds.Username)
+		accountKey := ""
+		if username != "" {
+			accountKey = username + "\x00" + ipKey
+		}
+
 		if accountLimiter != nil && accountKey != "" {
-			if err := accountLimiter.IsLimited(accountKey); err != nil {
+			if err := accountLimiter.Take(accountKey); err != nil {
 				return res.TooMayRequests()
 			}
 		}
 
-		user, err := config.CredentialChecker(rq.Context(), creds)
+		throttled := false
+		if usernameThrottle != nil && username != "" {
+			throttled = usernameThrottle.Take(username) != nil
+		}
+
+		if throttled {
+			select {
+			case <-ctx.Done():
+				return res.TooMayRequests()
+			case <-time.After(throttleDelay):
+			}
+		}
+
+		user, err := config.CredentialChecker(ctx, creds)
 		if err != nil {
-			if ipLimiter != nil {
-				_ = ipLimiter.Take(ipKey)
-			}
-
-			if accountLimiter != nil && accountKey != "" {
-				_ = accountLimiter.Take(accountKey)
-			}
-
 			// The credential checker's error can carry internal detail (and even
 			// distinguish "no such user" from "bad password"). Log it server-side
 			// and return a single generic failure to the client.
@@ -596,9 +637,25 @@ func loginHandler(config *Config) res.HandlerFunc2 {
 			return res.AppError("Login failed")
 		}
 
+		if ipLimiter != nil {
+			ipLimiter.Refund(ipKey)
+		}
+
+		if accountLimiter != nil && accountKey != "" {
+			accountLimiter.Refund(accountKey)
+		}
+
+		if usernameThrottle != nil && username != "" && !throttled {
+			usernameThrottle.Refund(username)
+		}
+
 		info, err := setupSession(rq, user, config)
 		if err != nil {
 			return res.Error(err)
+		}
+
+		if config.OmitTokensFromBody {
+			return res.Ok()
 		}
 
 		return res.Ok(info)
@@ -637,6 +694,7 @@ func createRefreshToken(user *auth.UserInfo, lifetime time.Duration) (token stri
 		expiry = time.Now().Add(lifetime)
 	}
 
+	user.RegisteredClaims.IssuedAt = jwt.NewNumericDate(time.Now())
 	user.RegisteredClaims.ExpiresAt = jwt.NewNumericDate(expiry)
 	user.TokenType = auth.TokenTypeRefresh
 
@@ -656,6 +714,7 @@ func createAccessToken(user *auth.UserInfo, lifetime time.Duration) (token strin
 		expiry = time.Now().Add(lifetime)
 	}
 
+	user.RegisteredClaims.IssuedAt = jwt.NewNumericDate(time.Now())
 	user.RegisteredClaims.ExpiresAt = jwt.NewNumericDate(expiry)
 	user.TokenType = auth.TokenTypeAccess
 

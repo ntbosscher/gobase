@@ -9,6 +9,7 @@ to fix when you bump the version. Every entry is tagged:
 
 It covers these upgrade windows, newest first:
 
+- [**`v0.16.0` → `v0.17.0`**](#v0160--v0170) — login limiter fixes, token options, safer s3fs uploads and links.
 - [**`v0.15.0` → `v0.16.0`**](#v0150--v0160) — pqworkqueue connection budget per queue, `NoWrapperTx`.
 - [**`v0.14.1` → `v0.15.0`**](#v0141--v0150) — new optional package `pqworkqueue/pqprogress`.
 - [**`v0.12.2` → `v0.13.0`**](#v0122--v0130) — pqworkqueue deadlock detection and a global job limit.
@@ -23,6 +24,49 @@ Regenerate the raw diff for any package with:
 git diff v0.8.0..HEAD -- <path>          # the v0.9.0 window
 git diff 2cb8487..v0.8.0 -- <path>       # the earlier window
 ```
+
+---
+
+# `v0.16.0` → `v0.17.0`
+
+No call site has to change.
+
+<a id="httpauth-v0170"></a>
+## auth/httpauth
+
+- **[behavior]** — The login handler now takes a rate-limit token before the credential check, and
+  gives it back when the login succeeds. Before, parallel requests all passed the check before the
+  first failure was counted.
+- **[behavior]** — The 429 lockout from `LoginPerUsernameRateLimit*` is now keyed on
+  (username, client IP). Failed attempts from one IP no longer lock out the same account on other
+  IPs. A second bucket, keyed on the username only, uses the same count and window. When it is
+  empty, each attempt waits `LoginPerUsernameThrottleDelay` (default 2s) before the credential
+  check. It never rejects the request.
+- **[behavior]** — Access and refresh tokens now have an `iat` claim (`RegisteredClaims.IssuedAt`).
+- New: `Config.OmitTokensFromBody`. When true, the login and refresh responses do not have the
+  tokens in the JSON body. Use it when the client uses only the cookies.
+- To end sessions (password reset, "log out everywhere"), make `ValidateActiveUser` reject the
+  refresh token. Compare `claims.IssuedAt` with a per-user time, or a session version that
+  `CredentialChecker` put in `claims.Extra`. An access token that is already issued stays valid until
+  it expires.
+
+<a id="ratelimit-v0170"></a>
+## ratelimit
+
+- New: `KeyedLimiter.Refund(key)` gives back one token.
+
+<a id="s3fs-v0170"></a>
+## integrations/s3fs
+
+- New: `GetPreSignedUploadURL4(ctx, key, expiry, contentLength, contentType)`. The URL accepts only
+  a body of that exact size and Content-Type. Use it in place of `GetPreSignedUploadURL3`: that URL
+  accepts any size and type, and can be used again until it expires.
+- New: `GetPreSignedPost(ctx, key, expiry, maxSize, contentType)` for browser form uploads. The
+  policy limits the size to 1..`maxSize` bytes and sets the Content-Type.
+- **[behavior]** — `DownloadLink2` with `Inline` now gives `inline` only for images (not SVG),
+  video, audio, PDF and `text/plain`. All other types, and unknown extensions, are `attachment`.
+- **[behavior]** — `Content-Disposition` (from `DownloadLink2` and `Upload`) now has a quoted ASCII
+  `filename` and an RFC 5987 `filename*`. Before, the filename was not quoted.
 
 ---
 

@@ -56,3 +56,41 @@ func TestKeyedLimiterRefill(t *testing.T) {
 		t.Fatalf("a should have refilled a token: %v", err)
 	}
 }
+
+func TestKeyedLimiterRefund(t *testing.T) {
+	k := NewKeyed(2, time.Hour)
+	defer k.Stop()
+
+	if err := k.Take("a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := k.Take("a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := k.Take("a"); err == nil {
+		t.Fatal("a should be limited")
+	}
+
+	k.Refund("a")
+
+	if err := k.Take("a"); err != nil {
+		t.Fatalf("refund should give back one token: %v", err)
+	}
+
+	// Refund never goes above the bucket count.
+	k.Refund("b")
+	k.Refund("b")
+	k.Refund("b")
+
+	for i := 0; i < 2; i++ {
+		if err := k.Take("b"); err != nil {
+			t.Fatalf("take %d for b should succeed: %v", i, err)
+		}
+	}
+
+	if err := k.Take("b"); err == nil {
+		t.Fatal("b should be limited after its count")
+	}
+}

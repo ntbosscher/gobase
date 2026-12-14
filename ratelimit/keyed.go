@@ -78,6 +78,19 @@ func (k *KeyedLimiter) Take(key string) error {
 	return ErrRateLimited
 }
 
+// Refund gives back one token taken with Take. Use it to reserve a token before
+// a slow check and return it when the event should not count (e.g. a
+// successful login). The bucket never goes above its count.
+func (k *KeyedLimiter) Refund(key string) {
+	now := time.Now()
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	b := k.refill(key, now)
+	b.tokens = math.Min(float64(k.count), b.tokens+1)
+}
+
 // IsLimited reports whether the key would be rate-limited without consuming a
 // token. Use it to block a caller and only Take on the events you want to count
 // (e.g. failed logins).
