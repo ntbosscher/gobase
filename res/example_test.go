@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func ExampleSetup() {
+func Example_setup() {
 
 	listen := env.Optional("LISTEN", ":8080")
 

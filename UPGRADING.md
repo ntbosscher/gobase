@@ -9,7 +9,8 @@ to fix when you bump the version. Every entry is tagged:
 
 It covers these upgrade windows, newest first:
 
-- [**`v0.16.0` → `v0.17.0`**](#v0160--v0170) — login limiter fixes, token options, safer s3fs uploads and links.
+- [**`v0.16.0` → `v0.17.0`**](#v0160--v0170) — Go 1.26 minimum, security upgrades of dependencies, login limiter fixes, token options,
+  safer s3fs uploads and links.
 - [**`v0.15.0` → `v0.16.0`**](#v0150--v0160) — pqworkqueue connection budget per queue, `NoWrapperTx`.
 - [**`v0.14.1` → `v0.15.0`**](#v0141--v0150) — new optional package `pqworkqueue/pqprogress`.
 - [**`v0.12.2` → `v0.13.0`**](#v0122--v0130) — pqworkqueue deadlock detection and a global job limit.
@@ -30,6 +31,15 @@ git diff 2cb8487..v0.8.0 -- <path>       # the earlier window
 # `v0.16.0` → `v0.17.0`
 
 No call site has to change.
+
+<a id="go-v0170"></a>
+## Go version and dependencies
+
+- **[compile]** — gobase now needs Go 1.26 (`go 1.26.0` in `go.mod`). Build your app with Go 1.26 or
+  later. Use go1.26.12 or later: it fixes the standard-library vulnerabilities that govulncheck
+  reports (net/http, crypto/tls, html/template, mime/multipart and others).
+- Security upgrades: `golang.org/x/net` v0.64.0, `golang.org/x/text` v0.44.0,
+  `github.com/go-chi/chi/v5` v5.5.0, `golang.org/x/image` v0.45.0.
 
 <a id="httpauth-v0170"></a>
 ## auth/httpauth
