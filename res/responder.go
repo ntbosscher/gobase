@@ -433,16 +433,19 @@ func WithCode(code int) Responder {
 	}
 }
 
+// NotAuthorized is a 401. The reason goes in the error field, so clients can show it to the user.
 func NotAuthorized(reason ...string) Responder {
 
+	str := "not authorized"
 	msg := "not authorized"
 	if len(reason) > 0 {
-		msg += ": " + strings.Join(reason, ", ")
+		str = strings.Join(reason, ", ")
+		msg += ": " + str
 	}
 
 	return &responder{
 		status: http.StatusUnauthorized,
-		data:   errorData("not authorized", "", msg, reason),
+		data:   errorData(str, "", msg, reason),
 	}
 }
 

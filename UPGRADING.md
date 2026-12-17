@@ -9,6 +9,8 @@ to fix when you bump the version. Every entry is tagged:
 
 It covers these upgrade windows, newest first:
 
+- [**`v0.17.0` → `v0.18.0`**](#v0170--v0180) — login and refresh failures return 401, `NotAuthorized`
+  shows the reason in `error`.
 - [**`v0.16.0` → `v0.17.0`**](#v0160--v0170) — Go 1.26 minimum, security upgrades of dependencies, login limiter fixes, token options,
   safer s3fs uploads and links.
 - [**`v0.15.0` → `v0.16.0`**](#v0150--v0160) — pqworkqueue connection budget per queue, `NoWrapperTx`.
@@ -25,6 +27,30 @@ Regenerate the raw diff for any package with:
 git diff v0.8.0..HEAD -- <path>          # the v0.9.0 window
 git diff 2cb8487..v0.8.0 -- <path>       # the earlier window
 ```
+
+---
+
+# `v0.17.0` → `v0.18.0`
+
+No call site has to change. Auth failures now return 401 with a message that clients can show.
+
+<a id="res-v0180"></a>
+## res
+
+- **[behavior]** — `res.NotAuthorized(reason...)` now puts the reasons in the `error` field. Before,
+  `error` was always `"not authorized"`. With no reason, `error` is still `"not authorized"`. The
+  `message` and `details` fields did not change. For example, the httpauth role check now returns
+  `error: "Doesn't have required role"`.
+  - Fix: update clients and tests that check for `error: "not authorized"` on a 401 with a reason.
+
+<a id="httpauth-v0180"></a>
+## auth/httpauth
+
+- **[behavior]** — A failed login (`"Login failed"`) and a rejected refresh token (`"Access denied"`)
+  now return `401 Unauthorized`. Before, they returned `500`. A missing refresh token
+  (`"Invalid refresh token"`) also returns 401. Before, it returned `400`. Update clients and tests
+  that check for 500 or 400. If your client refreshes the token when it gets a 401, make sure it
+  does not do this for a 401 from the refresh endpoint.
 
 ---
 

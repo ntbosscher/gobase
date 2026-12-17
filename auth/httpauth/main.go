@@ -431,13 +431,13 @@ func refreshHandler(config *Config) res.HandlerFunc2 {
 
 		refreshToken := cookieOrBearerToken(rq, config.getRefreshTokenCookieName())
 		if refreshToken == "" {
-			return res.BadRequest("Invalid refresh token")
+			return res.NotAuthorized("Invalid refresh token")
 		}
 
 		claims, err := parseJwt(refreshToken, auth.TokenTypeRefresh)
 		if err != nil {
 			er.ErrorLog.Println("httpauth: refresh: parse token:", err)
-			return res.AppError("Access denied")
+			return res.NotAuthorized("Access denied")
 		}
 
 		if config.ValidateActiveUser != nil {
@@ -448,7 +448,7 @@ func refreshHandler(config *Config) res.HandlerFunc2 {
 				removeCookies(rq, config)
 
 				er.ErrorLog.Println("httpauth: refresh: validate user:", err)
-				return res.AppError("Access denied")
+				return res.NotAuthorized("Access denied")
 			}
 		}
 
@@ -634,7 +634,7 @@ func loginHandler(config *Config) res.HandlerFunc2 {
 			// distinguish "no such user" from "bad password"). Log it server-side
 			// and return a single generic failure to the client.
 			er.ErrorLog.Println("httpauth: login: credential check:", err)
-			return res.AppError("Login failed")
+			return res.NotAuthorized("Login failed")
 		}
 
 		if ipLimiter != nil {
